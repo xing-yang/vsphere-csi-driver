@@ -290,6 +290,8 @@ func (s *Server) EnableVolumeReplication(ctx context.Context,
 
 // DisableVolumeReplication removes the primary group and its secondary group.
 // On the target site the replica is left for the source site to remove.
+// While a reprotect of the volume runs, the original group must stay, so the
+// call fails until the reprotect completes or fails.
 func (s *Server) DisableVolumeReplication(ctx context.Context,
 	req *replication.DisableVolumeReplicationRequest) (*replication.DisableVolumeReplicationResponse, error) {
 	ctx = logger.NewContextWithLogger(ctx)
@@ -306,13 +308,22 @@ func (s *Server) DisableVolumeReplication(ctx context.Context,
 		return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument, "invalid parameters: %v", err)
 	}
 	name := groupName(volumeID)
-	primary, err := client.FindOutgoingGroup(ctx, name)
-	if errors.Is(err, hms.ErrNotFound) {
+	primary, secondary, err := groups(ctx, client, volumeID)
+	if err != nil {
+		return nil, toStatus(log, "find replication group", err)
+	}
+	if primary == nil {
 		log.Infof("DisableVolumeReplication: no primary group %q on this site", name)
 		return &replication.DisableVolumeReplicationResponse{}, nil
 	}
+	op, err := runningReprotect(ctx, client, primary, secondary)
 	if err != nil {
-		return nil, toStatus(log, "find replication group", err)
+		return nil, toStatus(log, "get reprotect operation", err)
+	}
+	if op != nil {
+		return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+			"group %q is being re-protected (operation %s, phase %s); delete the VolumeReplication after "+
+				"the resync completes", name, op.OperationID, op.Phase)
 	}
 	if err := client.Unconfigure(ctx, primary, false); err != nil && !errors.Is(err, hms.ErrNotFound) {
 		return nil, toStatus(log, "unconfigure replication", err)
@@ -320,6 +331,53 @@ func (s *Server) DisableVolumeReplication(ctx context.Context,
 	s.forget(primary)
 	log.Infof("DisableVolumeReplication: unconfigured group %q (%s)", name, primary.Ref.Value)
 	return &replication.DisableVolumeReplicationResponse{}, nil
+}
+
+// runningReprotect returns the reprotect operation of the volume if one is in
+// progress. The operation is journaled on the HMS of the recovered site. On
+// the original site the primary group stopped replicating and the journal is
+// on the peer; on the recovered site the primary group is the reverse group,
+// the recovered secondary group still exists and the journal is local. A
+// failed reprotect does not block: deleting the VolumeReplication gives it up.
+func runningReprotect(ctx context.Context, client hms.Client,
+	primary, secondary *hms.Group) (*hms.ReprotectOperation, error) {
+	log := logger.GetLogger(ctx)
+	var journal hms.Client
+	var operationID string
+	switch {
+	case replicationStopped(primary):
+		operationID = hms.ReprotectOperationID(primary)
+		peer, err := client.Peer(ctx)
+		if err != nil {
+			if secondary != nil {
+				// The reverse group already reached this site.
+				return &hms.ReprotectOperation{OperationID: operationID, Phase: "unknown"}, nil
+			}
+			// Without the peer HMS this driver cannot have started a reprotect.
+			log.Debugf("cannot check for a reprotect of group %q: %v", primary.Name, err)
+			return nil, nil
+		}
+		journal = peer
+	case secondary != nil && secondary.Status == hms.StatusRecovered:
+		operationID = hms.ReprotectOperationID(secondary)
+		journal = client
+	default:
+		return nil, nil
+	}
+	op, err := journal.ReprotectOperation(ctx, operationID)
+	switch {
+	case errors.Is(err, hms.ErrNotFound) || errors.Is(err, hms.ErrNotSupported):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case op.Phase == hms.ReprotectPhaseComplete:
+		return nil, nil
+	case op.Error != "":
+		log.Warnf("reprotect %s of group %q failed in phase %s: %s; giving it up",
+			operationID, primary.Name, op.Phase, op.Error)
+		return nil, nil
+	}
+	return op, nil
 }
 
 func (s *Server) forget(g *hms.Group) {

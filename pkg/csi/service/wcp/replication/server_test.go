@@ -575,6 +575,100 @@ func TestFailoverReprotectAndFailback(t *testing.T) {
 	}
 }
 
+func disable(s *testSite) error {
+	_, err := s.server.DisableVolumeReplication(context.Background(),
+		&replication.DisableVolumeReplicationRequest{ReplicationSource: src(), Parameters: vrcParams})
+	return err
+}
+
+// failOver migrates the volume to site B and starts the reprotect on site A,
+// which stays in progress.
+func failOver(t *testing.T, fabric *hms.FakeFabric, a, b *testSite) {
+	t.Helper()
+	if err := enable(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := demote(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := promote(b, false); err != nil {
+		t.Fatal(err)
+	}
+	fabric.HoldReprotects(true)
+	wantReady(t, a, false)
+	fabric.HoldReprotects(false)
+}
+
+func TestDisableWaitsForReprotect(t *testing.T) {
+	fabric, a, b := newSites(t)
+	ctx := context.Background()
+	name := groupName(volumeID)
+	failOver(t, fabric, a, b)
+
+	// The original group must survive while the peer site adopts the volume.
+	wantCode(t, disable(a), codes.FailedPrecondition)
+	if _, err := fabric.Site(siteA).FindOutgoingGroup(ctx, name); err != nil {
+		t.Fatalf("original group removed during the reprotect: %v", err)
+	}
+	// Site B has no reverse group yet, so there is nothing to remove there.
+	if err := disable(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fabric.Site(siteB).FindIncomingGroup(ctx, name); err != nil {
+		t.Fatalf("recovered group removed during the reprotect: %v", err)
+	}
+
+	fabric.FinishReprotects()
+	wantReady(t, a, true)
+	// Site A is the target of the reverse group now: nothing to disable there.
+	if err := disable(a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fabric.Site(siteB).FindOutgoingGroup(ctx, name); err != nil {
+		t.Fatalf("disable on the target removed the reverse group: %v", err)
+	}
+	if err := disable(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fabric.Site(siteA).FindIncomingGroup(ctx, name); err == nil {
+		t.Fatal("reverse group still replicates into site A after disable")
+	}
+}
+
+// recoveredSiteDuringReprotect keeps the recovered group of site B visible
+// next to the reverse group, as HMS does until the reprotect cleans up.
+type recoveredSiteDuringReprotect struct {
+	hms.Client
+	reverse *hms.Group
+}
+
+func (c recoveredSiteDuringReprotect) FindOutgoingGroup(context.Context, string) (*hms.Group, error) {
+	return c.reverse, nil
+}
+
+func TestDisableOnRecoveredSiteWaitsForReprotect(t *testing.T) {
+	fabric, a, b := newSites(t)
+	failOver(t, fabric, a, b)
+	reverse := &hms.Group{Ref: hms.MoRef{Type: "HmsPrimaryGroup", Value: "GID-reverse"},
+		Name: groupName(volumeID), Status: hms.StatusSync}
+	b.server = NewServer(func(context.Context, map[string]string) (hms.Client, error) {
+		return recoveredSiteDuringReprotect{Client: fabric.Site(siteB), reverse: reverse}, nil
+	}, b.volumes)
+	wantCode(t, disable(b), codes.FailedPrecondition)
+}
+
+func TestDisableGivesUpFailedReprotect(t *testing.T) {
+	fabric, a, b := newSites(t)
+	failOver(t, fabric, a, b)
+	fabric.FailReprotects("peer site unreachable")
+	if err := disable(a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fabric.Site(siteA).FindOutgoingGroup(context.Background(), groupName(volumeID)); err == nil {
+		t.Fatal("original group still exists after disable")
+	}
+}
+
 func TestReprotectWithoutCheckpointCopiesWholeVolume(t *testing.T) {
 	fabric, a, b := newSites(t)
 	if err := enable(t, a); err != nil {

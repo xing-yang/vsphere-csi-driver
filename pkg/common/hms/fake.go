@@ -120,6 +120,19 @@ func (f *FakeFabric) FinishReprotects() {
 	f.pending = nil
 }
 
+// FailReprotects marks the reprotects that have not completed as failed.
+func (f *FakeFabric) FailReprotects(message string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sites {
+		for _, op := range s.operations {
+			if op.Phase != ReprotectPhaseComplete {
+				op.Error = message
+			}
+		}
+	}
+}
+
 // SetStatus overrides the status of a group on a site, for tests.
 func (f *FakeFabric) SetStatus(site, name, status string) {
 	f.mu.Lock()
